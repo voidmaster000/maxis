@@ -20,6 +20,17 @@ from bot.objects.hackclub_ai import AIError, ChatReply, ImageReply
 from tests.conftest import FakeInteraction, FakeUser
 
 
+class FakeAttachment:
+    def __init__(self, filename: str, content_type: str, data: bytes) -> None:
+        self.filename = filename
+        self.content_type = content_type
+        self.size = len(data)
+        self.data = data
+
+    async def read(self) -> bytes:
+        return self.data
+
+
 class FakeClient:
     """The AI client, minus the network."""
 
@@ -40,11 +51,18 @@ class FakeClient:
         self.chat_error = chat_error
         self.image_error = image_error
         self.chat_calls: list[tuple[str, list[dict[str, str]]]] = []
+        self.chat_ocr_flags: list[bool] = []
+        self.chat_search_flags: list[bool] = []
         self.image_calls: list[tuple[str, str, str]] = []
         self.moderated: list[str] = []
+        self.search_configured = True
 
-    async def chat(self, model, messages):
+    async def chat(
+        self, model, messages, *, use_mistral_ocr=False, use_web_search=False
+    ):
         self.chat_calls.append((model, messages))
+        self.chat_ocr_flags.append(use_mistral_ocr)
+        self.chat_search_flags.append(use_web_search)
         if self.chat_error:
             raise self.chat_error
         return ChatReply(self.text, model, 12, 3)
@@ -108,6 +126,111 @@ async def test_ask_sends_the_model_that_was_picked(ai):
     await ai.ask.callback(ai, interaction, "hello", "qwen/qwen3-32b")
 
     assert ai.client.chat_calls[0][0] == "qwen/qwen3-32b"
+
+
+async def test_ask_can_enable_web_search_for_one_request(ai):
+    interaction = FakeInteraction()
+
+    await ai.ask.callback(ai, interaction, "Find current news", web_search=True)
+
+    assert ai.client.chat_search_flags == [True]
+
+
+async def test_chat_web_search_defaults_to_off(ai):
+    interaction = FakeInteraction()
+
+    await ai.chat.callback(ai, interaction, "hello")
+
+    assert ai.client.chat_search_flags == [False]
+
+
+async def test_web_search_requires_its_own_api_key(ai):
+    ai.client.search_configured = False
+    interaction = FakeInteraction()
+
+    await ai.ask.callback(ai, interaction, "Find current news", web_search=True)
+
+    assert "Web search is not configured" in interaction.followups[0].description
+    assert ai.client.chat_calls == []
+
+
+async def test_web_search_errors_are_reported_without_mislabeling_ai_auth(ai):
+    ai.client.chat_error = AIError(
+        "search API rejected key", status=401, source="search"
+    )
+    interaction = FakeInteraction()
+
+    await ai.ask.callback(ai, interaction, "Find current news", web_search=True)
+
+    assert interaction.followups[0].description == (
+        "Web search access was rejected. Check its API key."
+    )
+
+
+async def test_ask_attaches_a_pdf_for_mistral_ocr(ai):
+    interaction = FakeInteraction()
+    attachment = FakeAttachment("notes.pdf", "application/pdf", b"%PDF-doc")
+
+    await ai.ask.callback(ai, interaction, "Summarize this", attachment=attachment)
+
+    _, messages = ai.client.chat_calls[0]
+    content = messages[-1]["content"]
+    assert content[0] == {"type": "text", "text": "Summarize this"}
+    assert content[1]["type"] == "file"
+    assert content[1]["file"]["filename"] == "notes.pdf"
+    assert content[1]["file"]["file_data"].startswith("data:application/pdf;base64,")
+    assert ai.client.chat_ocr_flags == [True]
+
+
+async def test_ask_attaches_an_image_without_pdf_ocr(ai):
+    interaction = FakeInteraction()
+    attachment = FakeAttachment("photo.png", "image/png", b"\x89PNG")
+
+    await ai.ask.callback(ai, interaction, "Describe this", attachment=attachment)
+
+    _, messages = ai.client.chat_calls[0]
+    image = messages[-1]["content"][1]["image_url"]["url"]
+    assert image.startswith("data:image/png;base64,")
+    assert ai.client.chat_ocr_flags == [False]
+
+
+async def test_chat_includes_upload_for_this_turn_but_does_not_store_file_bytes(ai):
+    interaction = FakeInteraction(channel_id=12)
+    attachment = FakeAttachment("notes.pdf", "application/pdf", b"%PDF-doc")
+
+    await ai.chat.callback(ai, interaction, "What is this?", attachment=attachment)
+
+    sent_messages = ai.client.chat_calls[0][1]
+    assert sent_messages[-1]["content"][1]["type"] == "file"
+    assert ai.client.chat_ocr_flags == [True]
+    assert global_state.ai_conversations[(12, 1)][0] == {
+        "role": "user",
+        "content": "What is this?",
+    }
+
+
+async def test_ask_rejects_an_unsupported_upload(ai):
+    interaction = FakeInteraction()
+    attachment = FakeAttachment("program.exe", "application/octet-stream", b"data")
+
+    await ai.ask.callback(ai, interaction, "Inspect this", attachment=attachment)
+
+    assert not interaction.deferred
+    assert "Upload a PDF or" in interaction.sent[0][0].description
+    assert ai.client.chat_calls == []
+
+
+async def test_ask_rejects_an_upload_over_the_size_limit(ai, monkeypatch):
+    monkeypatch.setattr(global_state, "MAX_ATTACHMENT_BYTES", 4 * 1024 * 1024)
+    interaction = FakeInteraction()
+    attachment = FakeAttachment("notes.pdf", "application/pdf", b"%PDF-doc")
+    attachment.size = global_state.MAX_ATTACHMENT_BYTES + 1
+
+    await ai.ask.callback(ai, interaction, "Summarize this", attachment=attachment)
+
+    assert not interaction.deferred
+    assert "4 MB or smaller" in interaction.sent[0][0].description
+    assert ai.client.chat_calls == []
 
 
 async def test_a_long_answer_is_attached_as_markdown(ai):
@@ -250,14 +373,16 @@ async def test_without_a_key_the_command_says_what_is_missing(ai):
     assert ai.client.chat_calls == []
 
 
-async def test_a_failed_call_explains_the_daily_limit(ai):
+async def test_a_402_error_does_not_claim_the_bot_daily_limit_was_reached(ai):
     ai.client.chat_error = AIError("nope", status=402)
     interaction = FakeInteraction()
 
     await ai.ask.callback(ai, interaction, "hello")
 
-    assert "spending limit" in interaction.followups[0].description
-    assert "HACKCLUB" not in interaction.followups[0].description.upper()
+    message = interaction.followups[0].description
+    assert "billing or account limit" in message
+    assert "HTTP 402" in message
+    assert "bot has reached its daily" not in message
     assert global_state.ai_text_usage == {}
     assert global_state.ai_text_times == {}
 
@@ -274,7 +399,7 @@ async def test_upstream_error_details_are_not_sent_to_discord(ai):
     message = interaction.followups[0].description
     assert "HACKCLUB" not in message.upper()
     assert "secret details" not in message
-    assert message == "The AI service could not complete the request."
+    assert message == "The AI service could not complete the request (HTTP 400)."
 
 
 # ------------------------------------------------------------------ image

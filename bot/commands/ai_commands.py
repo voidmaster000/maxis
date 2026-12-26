@@ -10,11 +10,13 @@ for the bot keep pictures at about $1.60 of the $3.00 daily limit, which leaves
 the text side room to run all day on a cheap model.
 """
 
+import base64
 import logging
 import os
 import re
 from datetime import UTC, datetime
 from io import BytesIO
+from typing import Any
 
 import discord
 from discord import app_commands
@@ -27,6 +29,15 @@ from bot.objects.hackclub_ai import AIError, ChatReply, HackClubAI, ImageReply
 logger = logging.getLogger(__name__)
 
 OWNER_USER_ID = int(os.getenv("OWNER_USER_ID", "783667580106702848"))
+
+_ATTACHMENT_MEDIA_TYPES = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
 
 ASPECT_RATIO_CHOICES = [
     app_commands.Choice(name=ratio, value=ratio)
@@ -120,6 +131,58 @@ async def image_model_autocomplete(
     return _image_choices(current)
 
 
+def _attachment_media_type(attachment: discord.Attachment) -> str:
+    """Return an accepted upload MIME type, rejecting unsupported files."""
+    extension = attachment.filename.rpartition(".")[2].lower()
+    media_type = _ATTACHMENT_MEDIA_TYPES.get(f".{extension}")
+    if media_type is None:
+        raise ValueError("Upload a PDF or a PNG, JPEG, WebP, or GIF image.")
+    if attachment.content_type not in (None, media_type):
+        raise ValueError("The uploaded file type does not match its filename.")
+    if attachment.size > global_state.MAX_ATTACHMENT_BYTES:
+        limit_mb = global_state.MAX_ATTACHMENT_BYTES // (1024 * 1024)
+        raise ValueError(f"Uploads must be {limit_mb} MB or smaller.")
+    return media_type
+
+
+async def _user_content(
+    prompt: str,
+    attachment: discord.Attachment | None,
+    media_type: str | None,
+) -> tuple[str | list[dict[str, Any]], bool]:
+    """Build multimodal chat content and indicate whether PDF OCR is needed."""
+    if attachment is None:
+        return prompt, False
+
+    data = await attachment.read()
+    if len(data) > global_state.MAX_ATTACHMENT_BYTES:
+        limit_mb = global_state.MAX_ATTACHMENT_BYTES // (1024 * 1024)
+        raise ValueError(f"Uploads must be {limit_mb} MB or smaller.")
+    if not data:
+        raise ValueError("The uploaded file is empty.")
+
+    encoded = base64.b64encode(data).decode("ascii")
+    if media_type == "application/pdf":
+        return [
+            {"type": "text", "text": prompt},
+            {
+                "type": "file",
+                "file": {
+                    "filename": attachment.filename,
+                    "file_data": f"data:{media_type};base64,{encoded}",
+                },
+            },
+        ], True
+
+    return [
+        {"type": "text", "text": prompt},
+        {
+            "type": "image_url",
+            "image_url": {"url": f"data:{media_type};base64,{encoded}"},
+        },
+    ], False
+
+
 # --------------------------------------------------------------------------
 # Budgets
 # --------------------------------------------------------------------------
@@ -209,12 +272,21 @@ def _error_embed(message: str) -> discord.Embed:
 
 def _failure_message(error: AIError) -> str:
     """Turn a failed call into something worth reading."""
+    if error.source == "search":
+        if error.status in (401, 403):
+            return "Web search access was rejected. Check its API key."
+        if error.status == 429:
+            return "Web search is rate limiting requests. Try again shortly."
+        if error.status is not None and error.status >= 500:
+            return "Web search is temporarily unavailable. Try again shortly."
+        status = f" (HTTP {error.status})" if error.status is not None else ""
+        return f"Web search could not complete the request{status}."
     if error.status == 401:
         return "The AI API key was rejected."
     if error.status == 402:
         return (
-            "The bot has reached its daily AI spending limit. "
-            "Try again after 00:00 UTC."
+            "The AI request was rejected because of a billing or account limit "
+            "(HTTP 402). Check the configured AI account."
         )
     if error.status == 429:
         wait = (
@@ -225,7 +297,8 @@ def _failure_message(error: AIError) -> str:
         return "The AI service is rate limiting requests." + wait
     if error.status is not None and error.status >= 500:
         return "The AI service is temporarily unavailable. Try again shortly."
-    return "The AI service could not complete the request."
+    status = f" (HTTP {error.status})" if error.status is not None else ""
+    return f"The AI service could not complete the request{status}."
 
 
 async def _send_answer(interaction: discord.Interaction, reply: ChatReply) -> None:
@@ -307,36 +380,84 @@ class AI(commands.GroupCog, group_name="ai"):
         self,
         interaction: discord.Interaction,
         model: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
+        *,
+        use_mistral_ocr: bool = False,
+        use_web_search: bool = False,
     ) -> ChatReply | None:
         """Run one chat call, reporting failures in the channel."""
+        if use_web_search and not self.client.search_configured:
+            await interaction.followup.send(
+                embed=_error_embed("Web search is not configured."),
+                ephemeral=True,
+            )
+            return None
         try:
-            return await self.client.chat(model, messages)
+            return await self.client.chat(
+                model,
+                messages,
+                use_mistral_ocr=use_mistral_ocr,
+                use_web_search=use_web_search,
+            )
         except AIError as error:
             logger.warning("AI chat failed: %s", error)
             await interaction.followup.send(embed=_error_embed(_failure_message(error)))
             return None
 
     @app_commands.command(
-        name="ask", description="Ask an AI a question, without keeping the answer"
+        name="ask", description="Ask an AI, optionally with a PDF or image"
     )
     @app_commands.describe(
-        prompt="What to ask", model="Model to use (defaults to a cheap one)"
+        prompt="What to ask",
+        model="Model to use (defaults to a cheap one)",
+        attachment="Optional PDF or image to include",
+        web_search="Search the web for current information",
     )
     @app_commands.autocomplete(model=text_model_autocomplete)
-    async def ask(self, interaction: discord.Interaction, prompt: str, model: str = ""):
+    async def ask(
+        self,
+        interaction: discord.Interaction,
+        prompt: str,
+        model: str = "",
+        attachment: discord.Attachment | None = None,
+        web_search: bool = False,
+    ):
         if not await self._check_text(interaction):
             return
+
+        try:
+            media_type = (
+                _attachment_media_type(attachment) if attachment is not None else None
+            )
+        except ValueError as error:
+            await reply_error(interaction, str(error))
+            return
+
         await interaction.response.defer()
+        try:
+            content, use_mistral_ocr = await _user_content(
+                prompt, attachment, media_type
+            )
+        except (discord.HTTPException, ValueError) as error:
+            logger.warning("Could not read AI attachment: %s", error)
+            await interaction.followup.send(
+                embed=_error_embed(
+                    "Could not read that upload. Try attaching it again."
+                ),
+                ephemeral=True,
+            )
+            return
 
         messages = [
             {"role": "system", "content": global_state.AI_SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
+            {"role": "user", "content": content},
         ]
         reply = await self._chat(
             interaction,
             _model_id(model, _text_models()) or global_state.AI_DEFAULT_TEXT_MODEL,
             messages,
+            use_mistral_ocr=use_mistral_ocr,
+            use_web_search=web_search,
         )
         if reply is None:
             return
@@ -344,23 +465,53 @@ class AI(commands.GroupCog, group_name="ai"):
         await _send_answer(interaction, reply)
 
     @app_commands.command(
-        name="chat", description="Chat with an AI, remembering the conversation"
+        name="chat", description="Chat with an AI, optionally with a PDF or image"
     )
     @app_commands.describe(
         prompt="What to say",
         model="Model to use (defaults to a cheap one)",
+        attachment="Optional PDF or image to include",
+        web_search="Search the web for current information",
     )
     @app_commands.autocomplete(model=text_model_autocomplete)
     async def chat(
-        self, interaction: discord.Interaction, prompt: str, model: str = ""
+        self,
+        interaction: discord.Interaction,
+        prompt: str,
+        model: str = "",
+        attachment: discord.Attachment | None = None,
+        web_search: bool = False,
     ):
         if not await self._check_text(interaction):
             return
+
+        try:
+            media_type = (
+                _attachment_media_type(attachment) if attachment is not None else None
+            )
+        except ValueError as error:
+            await reply_error(interaction, str(error))
+            return
+
         await interaction.response.defer()
+        try:
+            content, use_mistral_ocr = await _user_content(
+                prompt, attachment, media_type
+            )
+        except (discord.HTTPException, ValueError) as error:
+            logger.warning("Could not read AI attachment: %s", error)
+            await interaction.followup.send(
+                embed=_error_embed(
+                    "Could not read that upload. Try attaching it again."
+                ),
+                ephemeral=True,
+            )
+            return
 
         key = (interaction.channel_id or 0, interaction.user.id)
         history = global_state.ai_conversations.get(key, [])
-        question = {"role": "user", "content": prompt}
+        question = {"role": "user", "content": content}
+        remembered_question = {"role": "user", "content": prompt}
         messages = [
             {"role": "system", "content": global_state.AI_SYSTEM_PROMPT},
             *history,
@@ -370,13 +521,15 @@ class AI(commands.GroupCog, group_name="ai"):
             interaction,
             _model_id(model, _text_models()) or global_state.AI_DEFAULT_TEXT_MODEL,
             messages,
+            use_mistral_ocr=use_mistral_ocr,
+            use_web_search=web_search,
         )
         if reply is None:
             return
 
         _record_text(interaction.user.id)
         answer = {"role": "assistant", "content": reply.text}
-        global_state.ai_conversations[key] = (history + [question, answer])[
+        global_state.ai_conversations[key] = (history + [remembered_question, answer])[
             -global_state.AI_MAX_HISTORY_MESSAGES :
         ]
         await _send_answer(interaction, reply)
@@ -447,7 +600,9 @@ class AI(commands.GroupCog, group_name="ai"):
     @app_commands.describe(enabled="Whether image limits and moderation are enabled")
     async def guards(self, interaction: discord.Interaction, enabled: bool):
         if interaction.user.id != OWNER_USER_ID:
-            await reply_error(interaction, "You do not have permission to use this command.")
+            await reply_error(
+                interaction, "You do not have permission to use this command."
+            )
             return
 
         global_state.AI_IMAGE_GUARDS_ENABLED = enabled

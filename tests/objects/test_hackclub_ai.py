@@ -125,6 +125,105 @@ async def test_a_chat_request_asks_for_a_bounded_non_streamed_answer(client):
     assert payload["stream"] is False
 
 
+async def test_pdf_chat_request_selects_mistral_ocr(client):
+    calls = []
+    client._post = lambda path, payload, **kwargs: calls.append(payload) or answer()
+
+    await client.chat(
+        "some-model",
+        [{"role": "user", "content": [{"type": "file"}]}],
+        use_mistral_ocr=True,
+    )
+
+    assert calls[0]["plugins"] == [
+        {"id": "file-parser", "pdf": {"engine": "mistral-ocr"}}
+    ]
+
+
+async def test_chat_without_pdf_does_not_enable_ocr(client):
+    calls = []
+    client._post = lambda path, payload, **kwargs: calls.append(payload) or answer()
+
+    await client.chat("some-model", [{"role": "user", "content": "hello"}])
+
+    assert "plugins" not in calls[0]
+
+
+async def test_chat_can_include_hack_club_search_results(client, monkeypatch):
+    calls = []
+    search_calls = []
+    client._post = lambda path, payload, **kwargs: calls.append(payload) or answer()
+    monkeypatch.setattr(global_state, "HACKCLUB_SEARCH_API_KEY", "search-test-key")
+
+    def search(url, *, params, headers, timeout):
+        search_calls.append((url, params, headers, timeout))
+        return FakeResponse(
+            200,
+            {
+                "web": {
+                    "results": [
+                        {
+                            "title": "Current result",
+                            "url": "https://example.com",
+                            "description": "Relevant details",
+                        }
+                    ]
+                }
+            },
+        )
+
+    monkeypatch.setattr(requests, "get", search)
+
+    await client.chat(
+        "some-model",
+        [{"role": "user", "content": "Find current news"}],
+        use_web_search=True,
+    )
+
+    assert search_calls == [
+        (
+            "https://search.hackclub.com/res/v1/web/search",
+            {"q": "Find current news", "count": 3},
+            {"Authorization": "Bearer search-test-key"},
+            global_state.AI_SEARCH_TIMEOUT,
+        )
+    ]
+    assert "plugins" not in calls[0]
+    assert "Current result" in calls[0]["messages"][0]["content"]
+    assert "[Current result](https://example.com)" in calls[0]["messages"][0]["content"]
+
+
+async def test_chat_combines_web_search_and_pdf_ocr(client, monkeypatch):
+    calls = []
+    client._post = lambda path, payload, **kwargs: calls.append(payload) or answer()
+    monkeypatch.setattr(global_state, "HACKCLUB_SEARCH_API_KEY", "search-test-key")
+    monkeypatch.setattr(
+        requests,
+        "get",
+        lambda *args, **kwargs: FakeResponse(200, {"web": {"results": []}}),
+    )
+
+    await client.chat(
+        "some-model",
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Summarize this document"},
+                    {"type": "file"},
+                ],
+            }
+        ],
+        use_mistral_ocr=True,
+        use_web_search=True,
+    )
+
+    assert calls[0]["plugins"] == [
+        {"id": "file-parser", "pdf": {"engine": "mistral-ocr"}}
+    ]
+    assert "No relevant web results were found." in calls[0]["messages"][0]["content"]
+
+
 @pytest.mark.parametrize("body", [{}, {"choices": []}, {"choices": [{"message": {}}]}])
 async def test_an_answer_with_no_text_is_an_error(client, body):
     client._post = lambda *args, **kwargs: body

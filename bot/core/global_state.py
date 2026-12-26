@@ -101,6 +101,7 @@ MONTHLY_COOLDOWN: int = 2592000
 
 HACKCLUB_AI_KEY: str = os.getenv("HACKCLUB_AI_KEY", "")
 HACKCLUB_AI_BASE: str = "https://ai.hackclub.com/proxy/v1"
+HACKCLUB_SEARCH_API_KEY: str = os.getenv("HACKCLUB_SEARCH_API_KEY", "")
 
 # Text is the cheap half of the quota: a real question through the default came
 # back in 133 tokens for $0.00006, so even the 500-a-day bot cap is cents. It is
@@ -191,6 +192,7 @@ AI_TEXT_TIMEOUT: int = 60
 AI_IMAGE_TIMEOUT: int = 180
 AI_MODERATION_TIMEOUT: int = 20
 AI_MODELS_TIMEOUT: int = 10
+AI_SEARCH_TIMEOUT: int = 10
 
 # How much of a conversation is resent with each /ai chat turn. A turn is a user
 # message plus the answer, so this is ten exchanges.

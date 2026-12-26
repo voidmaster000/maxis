@@ -102,6 +102,7 @@ CONNSTR=your_mongodb_connection_string
 PORT=8080
 EXAPI=your_exchange_rate_api_key
 HACKCLUB_AI_KEY=your_hack_club_ai_key
+HACKCLUB_SEARCH_API_KEY=your_hack_club_search_api_key
 ```
 
 ### Environment Variables
@@ -111,6 +112,8 @@ HACKCLUB_AI_KEY=your_hack_club_ai_key
 - `PORT` (optional, default `8080`): FastAPI web server port
 - `EXAPI` (optional but required for `/currconv`): ExchangeRate API key
 - `HACKCLUB_AI_KEY` (optional but required for `/ai`): Hack Club AI key
+- `HACKCLUB_SEARCH_API_KEY` (optional; required when `web_search` is enabled):
+  Hack Club Search API key
 
 ## Run
 
@@ -183,8 +186,8 @@ top-level, because it documents the categories rather than being one.
 
 ### `/ai`
 
-- `/ai chat <prompt> [model]`
-- `/ai ask <prompt> [model]`
+- `/ai chat <prompt> [model] [attachment] [web_search]`
+- `/ai ask <prompt> [model] [attachment] [web_search]`
 - `/ai image <prompt> [model] [aspect_ratio]`
 - `/ai reset`
 - `/ai usage`
@@ -201,6 +204,15 @@ curated list in `global_state` if that fetch fails. Image models are labelled
 with what they cost in credits, which is how the daily image budget is
 counted. Both sides are capped per user and bot-wide, and the counters roll
 over at 00:00 UTC, which is when the API's daily spend limit resets.
+
+`/ai ask` and `/ai chat` accept an optional PDF or PNG, JPEG, WebP, or GIF
+attachment up to 8 MB. PDFs are sent through Mistral OCR; images are attached
+directly to the model request. In `/ai chat`, file contents are used for that
+turn only and are not retained in conversation history, so attach them again
+for follow-up questions that need the file.
+Both text commands also have a `web_search` option, off by default, to fetch
+three current results from the Hack Club Search API for that request. This
+requires its separate API key and follows the search API's rate limits.
 
 ## Shop Items (Current)
 

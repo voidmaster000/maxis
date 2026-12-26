@@ -31,10 +31,12 @@ class AIError(Exception):
         *,
         status: int | None = None,
         retry_after: int | None = None,
+        source: str = "ai",
     ) -> None:
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+        self.source = source
 
 
 class ChatReply(NamedTuple):
@@ -61,21 +63,68 @@ class HackClubAI:
         self.api_key = api_key if api_key is not None else global_state.HACKCLUB_AI_KEY
 
     @property
+    def search_configured(self) -> bool:
+        """Whether the separate Hack Club Search API key is configured."""
+        return bool(global_state.HACKCLUB_SEARCH_API_KEY)
+
+    @property
     def configured(self) -> bool:
         """Whether there is a key to send at all."""
         return bool(self.api_key)
 
-    async def chat(self, model: str, messages: list[dict[str, str]]) -> ChatReply:
+    async def chat(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        use_mistral_ocr: bool = False,
+        use_web_search: bool = False,
+    ) -> ChatReply:
         """Send a conversation and return the assistant's answer."""
+        request_messages = messages
+        if use_web_search:
+            results = await asyncio.to_thread(
+                self._search_web, _last_user_text(messages)
+            )
+            request_messages = [dict(message) for message in messages]
+            system_message = next(
+                (
+                    message
+                    for message in request_messages
+                    if message.get("role") == "system"
+                ),
+                None,
+            )
+            search_context = (
+                "Use these current web search results when relevant. Cite sources "
+                "using markdown links.\n\n"
+                f"{results or 'No relevant web results were found.'}"
+            )
+            if system_message is None:
+                request_messages.insert(
+                    0, {"role": "system", "content": search_context}
+                )
+            else:
+                system_message["content"] = (
+                    f"{system_message.get('content', '')}\n\n{search_context}"
+                )
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": request_messages,
+            "max_tokens": global_state.AI_MAX_ANSWER_TOKENS,
+            "stream": False,
+        }
+        plugins: list[dict[str, Any]] = []
+        if use_mistral_ocr:
+            plugins.append({"id": "file-parser", "pdf": {"engine": "mistral-ocr"}})
+        if plugins:
+            payload["plugins"] = plugins
+
         data = await asyncio.to_thread(
             self._post,
             "/chat/completions",
-            {
-                "model": model,
-                "messages": messages,
-                "max_tokens": global_state.AI_MAX_ANSWER_TOKENS,
-                "stream": False,
-            },
+            payload,
             timeout=global_state.AI_TEXT_TIMEOUT,
         )
         choices = data.get("choices") or []
@@ -106,6 +155,53 @@ class HackClubAI:
             model=str(data.get("model") or model),
             prompt_tokens=int(usage.get("prompt_tokens") or 0),
             completion_tokens=int(usage.get("completion_tokens") or 0),
+        )
+
+    def _search_web(self, query: str) -> str:
+        """Fetch a few web results from the separate Hack Club Search API."""
+        api_key = global_state.HACKCLUB_SEARCH_API_KEY
+        if not api_key:
+            raise AIError("Web search is not configured.")
+        try:
+            response = requests.get(
+                "https://search.hackclub.com/res/v1/web/search",
+                params={"q": query[:400], "count": 3},
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=global_state.AI_SEARCH_TIMEOUT,
+            )
+        except requests.RequestException as error:
+            raise AIError(
+                "Could not reach the web search service.", source="search"
+            ) from error
+        if response.status_code >= 400:
+            raise AIError(
+                "The web search service rejected the request.",
+                status=response.status_code,
+                retry_after=_retry_after(response),
+                source="search",
+            )
+
+        try:
+            body = response.json()
+        except ValueError as error:
+            raise AIError(
+                "The web search service returned an invalid response.",
+                source="search",
+            ) from error
+        if not isinstance(body, dict):
+            raise AIError(
+                "The web search service returned an unexpected response.",
+                source="search",
+            )
+        web = body.get("web")
+        results = web.get("results") if isinstance(web, dict) else []
+        if not isinstance(results, list):
+            results = []
+        return "\n\n".join(
+            f"[{result.get('title') or 'Untitled'}]({result['url']})\n"
+            f"{result.get('description') or ''}"
+            for result in results[:3]
+            if isinstance(result, dict) and isinstance(result.get("url"), str)
         )
 
     async def image(self, model: str, prompt: str, aspect_ratio: str) -> ImageReply:
@@ -231,6 +327,27 @@ def _checked(response: requests.Response) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise AIError("The AI service sent an unexpected response.")
     return body
+
+
+def _last_user_text(messages: list[dict[str, Any]]) -> str:
+    """Get the latest user text as a search query, including multimodal prompts."""
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content.strip()
+            if text:
+                return text[:400]
+        if isinstance(content, list):
+            text = " ".join(
+                str(part["text"])
+                for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            ).strip()
+            if text:
+                return text[:400]
+    raise AIError("Web search requires a text prompt.")
 
 
 def _error_message(response: requests.Response) -> str:
