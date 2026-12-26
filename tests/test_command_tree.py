@@ -138,6 +138,12 @@ def test_a_signature_shows_the_qualified_name_and_its_parameters():
     assert embed.fields[0].name == "/economy balance (user)"
 
 
+def test_owner_ai_guard_toggle_is_hidden_from_help():
+    embed = help_category_embed(help_group(bot, "ai"))
+
+    assert all("/ai guards" not in field.name for field in embed.fields)
+
+
 async def ask_help(*args) -> FakeInteraction:
     """Run /help the way discord.py would, and hand back what it replied with."""
     interaction = FakeInteraction()

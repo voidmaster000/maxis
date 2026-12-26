@@ -181,11 +181,11 @@ AI_ASPECT_RATIOS: tuple[str, ...] = (
 # Sized for ten people: four image credits each is $1.60 of the $3.00 day, and
 # the text caps leave the rest fit even if everyone picks an expensive model.
 AI_TEXT_COOLDOWN: int = 10
-AI_IMAGE_COOLDOWN: int = 300
 AI_TEXT_DAILY_REQUESTS: int = 50
 AI_IMAGE_DAILY_CREDITS: int = 4
 AI_TEXT_DAILY_TOTAL: int = 500
 AI_IMAGE_DAILY_TOTAL: int = 40
+AI_IMAGE_GUARDS_ENABLED: bool = True
 
 AI_TEXT_TIMEOUT: int = 60
 AI_IMAGE_TIMEOUT: int = 180
@@ -310,7 +310,6 @@ ai_conversations: dict[tuple[int, int], list[dict[str, str]]] = {}
 # AI cooldowns and daily counters. The counters reset when ai_usage_day moves
 # past the UTC date the API bills on.
 ai_text_times: dict[int, datetime] = {}
-ai_image_times: dict[int, datetime] = {}
 ai_text_usage: dict[int, int] = {}
 ai_image_usage: dict[int, int] = {}
 ai_text_total: int = 0

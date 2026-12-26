@@ -31,7 +31,6 @@ MUTABLE_STATE = (
     "ai_image_credits",
     "ai_conversations",
     "ai_text_times",
-    "ai_image_times",
     "ai_text_usage",
     "ai_image_usage",
     "ai_text_total",

@@ -11,6 +11,7 @@ import pytest
 
 from bot.commands.ai_commands import (
     AI,
+    OWNER_USER_ID,
     image_model_autocomplete,
     text_model_autocomplete,
 )
@@ -63,6 +64,7 @@ class FakeClient:
 def ai():
     cog = AI()
     cog.client = FakeClient()
+    global_state.AI_IMAGE_GUARDS_ENABLED = True
     # A day stamp, as if a command had already run today, so the counters a
     # test preloads survive the rollover check at the top of each command.
     global_state.ai_usage_day = datetime.now(UTC).date().isoformat()
@@ -71,9 +73,8 @@ def ai():
 
 @pytest.fixture
 def no_cooldown(monkeypatch):
-    """Drop the cooldowns so a test can make two calls in a row."""
+    """Drop the text cooldown so a test can make two calls in a row."""
     monkeypatch.setattr(global_state, "AI_TEXT_COOLDOWN", 0)
-    monkeypatch.setattr(global_state, "AI_IMAGE_COOLDOWN", 0)
 
 
 # ------------------------------------------------------------------- text
@@ -244,7 +245,8 @@ async def test_without_a_key_the_command_says_what_is_missing(ai):
 
     await ai.ask.callback(ai, interaction, "hello")
 
-    assert "HACKCLUB_AI_KEY" in interaction.sent[0][0].description
+    assert "HACKCLUB" not in interaction.sent[0][0].description.upper()
+    assert "bot configuration" in interaction.sent[0][0].description
     assert ai.client.chat_calls == []
 
 
@@ -255,8 +257,24 @@ async def test_a_failed_call_explains_the_daily_limit(ai):
     await ai.ask.callback(ai, interaction, "hello")
 
     assert "spending limit" in interaction.followups[0].description
+    assert "HACKCLUB" not in interaction.followups[0].description.upper()
     assert global_state.ai_text_usage == {}
     assert global_state.ai_text_times == {}
+
+
+async def test_upstream_error_details_are_not_sent_to_discord(ai):
+    ai.client.chat_error = AIError(
+        "Hack Club AI service rejected the request with secret details",
+        status=400,
+    )
+    interaction = FakeInteraction()
+
+    await ai.ask.callback(ai, interaction, "hello")
+
+    message = interaction.followups[0].description
+    assert "HACKCLUB" not in message.upper()
+    assert "secret details" not in message
+    assert message == "The AI service could not complete the request."
 
 
 # ------------------------------------------------------------------ image
@@ -275,6 +293,57 @@ async def test_image_generates_and_attaches_a_picture(ai):
     assert embed.image.url == "attachment://image-1.png"
     assert interaction.followup_files[0].filename == "image-1.png"
     assert global_state.ai_image_usage[1] == 1
+
+
+async def test_image_commands_have_no_per_user_cooldown(ai):
+    first = FakeInteraction()
+    second = FakeInteraction()
+
+    await ai.image.callback(ai, first, "a cat")
+    await ai.image.callback(ai, second, "a dog")
+
+    assert len(ai.client.image_calls) == 2
+    assert global_state.ai_image_usage[1] == 2
+
+
+async def test_owner_can_disable_image_guards(ai):
+    interaction = FakeInteraction(FakeUser(OWNER_USER_ID))
+
+    await ai.guards.callback(ai, interaction, False)
+
+    assert global_state.AI_IMAGE_GUARDS_ENABLED is False
+    assert interaction.sent[0][0].description.endswith("now disabled.")
+
+    await ai.guards.callback(ai, interaction, True)
+
+    assert global_state.AI_IMAGE_GUARDS_ENABLED is True
+    assert interaction.sent[1][0].description.endswith("now enabled.")
+
+
+async def test_non_owner_cannot_disable_image_guards(ai):
+    interaction = FakeInteraction(FakeUser(2))
+
+    await ai.guards.callback(ai, interaction, False)
+
+    assert global_state.AI_IMAGE_GUARDS_ENABLED is True
+    assert "permission" in interaction.sent[0][0].description
+
+
+async def test_disabled_image_guards_bypass_limits_and_moderation(ai):
+    global_state.AI_IMAGE_GUARDS_ENABLED = False
+    global_state.ai_image_usage[1] = global_state.AI_IMAGE_DAILY_CREDITS
+    global_state.ai_image_total = global_state.AI_IMAGE_DAILY_TOTAL
+    ai.client.flagged = True
+    interaction = FakeInteraction()
+
+    await ai.image.callback(ai, interaction, "a cat")
+
+    assert ai.client.image_calls == [
+        (global_state.AI_DEFAULT_IMAGE_MODEL, "a cat", "1:1")
+    ]
+    assert ai.client.moderated == []
+    assert global_state.ai_image_usage[1] == global_state.AI_IMAGE_DAILY_CREDITS
+    assert global_state.ai_image_total == global_state.AI_IMAGE_DAILY_TOTAL
 
 
 async def test_a_flagged_prompt_costs_nothing(ai):

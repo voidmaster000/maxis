@@ -11,6 +11,7 @@ the text side room to run all day on a cheap model.
 """
 
 import logging
+import os
 import re
 from datetime import UTC, datetime
 from io import BytesIO
@@ -24,6 +25,8 @@ from bot.core.helper import get_random_color, reply_error
 from bot.objects.hackclub_ai import AIError, ChatReply, HackClubAI, ImageReply
 
 logger = logging.getLogger(__name__)
+
+OWNER_USER_ID = int(os.getenv("OWNER_USER_ID", "783667580106702848"))
 
 ASPECT_RATIO_CHOICES = [
     app_commands.Choice(name=ratio, value=ratio)
@@ -171,12 +174,8 @@ def _record_text(user_id: int) -> None:
 
 def _image_refusal(user_id: int, credits: int) -> str | None:
     """Why this picture cannot be made, or None if it can."""
-    wait = _cooldown_remaining(
-        global_state.ai_image_times, user_id, global_state.AI_IMAGE_COOLDOWN
-    )
-    if wait:
-        minutes, seconds = divmod(wait, 60)
-        return f"You are on cooldown. Try again in {minutes}m {seconds}s."
+    if not global_state.AI_IMAGE_GUARDS_ENABLED:
+        return None
     used = global_state.ai_image_usage.get(user_id, 0)
     if used + credits > global_state.AI_IMAGE_DAILY_CREDITS:
         left = max(0, global_state.AI_IMAGE_DAILY_CREDITS - used)
@@ -191,7 +190,8 @@ def _image_refusal(user_id: int, credits: int) -> str | None:
 
 
 def _record_image(user_id: int, credits: int) -> None:
-    global_state.ai_image_times[user_id] = datetime.now(UTC)
+    if not global_state.AI_IMAGE_GUARDS_ENABLED:
+        return
     global_state.ai_image_usage[user_id] = (
         global_state.ai_image_usage.get(user_id, 0) + credits
     )
@@ -210,10 +210,10 @@ def _error_embed(message: str) -> discord.Embed:
 def _failure_message(error: AIError) -> str:
     """Turn a failed call into something worth reading."""
     if error.status == 401:
-        return "The AI API key was rejected. Check `HACKCLUB_AI_KEY`."
+        return "The AI API key was rejected."
     if error.status == 402:
         return (
-            "The bot has reached the Hack Club AI daily spending limit. "
+            "The bot has reached its daily AI spending limit. "
             "Try again after 00:00 UTC."
         )
     if error.status == 429:
@@ -223,7 +223,9 @@ def _failure_message(error: AIError) -> str:
             else " Try again shortly."
         )
         return "The AI service is rate limiting requests." + wait
-    return str(error)
+    if error.status is not None and error.status >= 500:
+        return "The AI service is temporarily unavailable. Try again shortly."
+    return "The AI service could not complete the request."
 
 
 async def _send_answer(interaction: discord.Interaction, reply: ChatReply) -> None:
@@ -292,7 +294,7 @@ class AI(commands.GroupCog, group_name="ai"):
         _roll_usage_day()
         if not self.client.configured:
             await reply_error(
-                interaction, "AI is not configured: set HACKCLUB_AI_KEY in .env."
+                interaction, "AI is not configured. Check the bot configuration."
             )
             return False
         refusal = _text_refusal(interaction.user.id)
@@ -397,7 +399,7 @@ class AI(commands.GroupCog, group_name="ai"):
         _roll_usage_day()
         if not self.client.configured:
             await reply_error(
-                interaction, "AI is not configured: set HACKCLUB_AI_KEY in .env."
+                interaction, "AI is not configured. Check the bot configuration."
             )
             return
 
@@ -411,17 +413,22 @@ class AI(commands.GroupCog, group_name="ai"):
             return
 
         await interaction.response.defer()
-        try:
-            flagged = await self.client.is_flagged(prompt)
-        except AIError as error:
-            logger.warning("AI moderation failed: %s", error)
-            await interaction.followup.send(embed=_error_embed(_failure_message(error)))
-            return
-        if flagged:
-            await interaction.followup.send(
-                embed=_error_embed("That prompt was rejected by the moderation check.")
-            )
-            return
+        if global_state.AI_IMAGE_GUARDS_ENABLED:
+            try:
+                flagged = await self.client.is_flagged(prompt)
+            except AIError as error:
+                logger.warning("AI moderation failed: %s", error)
+                await interaction.followup.send(
+                    embed=_error_embed(_failure_message(error))
+                )
+                return
+            if flagged:
+                await interaction.followup.send(
+                    embed=_error_embed(
+                        "That prompt was rejected by the moderation check."
+                    )
+                )
+                return
 
         try:
             reply = await self.client.image(chosen, prompt, aspect_ratio)
@@ -432,6 +439,27 @@ class AI(commands.GroupCog, group_name="ai"):
 
         _record_image(interaction.user.id, credits)
         await _send_image(interaction, reply, prompt, credits)
+
+    @app_commands.command(
+        name="guards",
+        description="Enable or disable AI image limits and moderation",
+    )
+    @app_commands.describe(enabled="Whether image limits and moderation are enabled")
+    async def guards(self, interaction: discord.Interaction, enabled: bool):
+        if interaction.user.id != OWNER_USER_ID:
+            await reply_error(interaction, "You do not have permission to use this command.")
+            return
+
+        global_state.AI_IMAGE_GUARDS_ENABLED = enabled
+        state = "enabled" if enabled else "disabled"
+        await interaction.response.send_message(
+            embed=discord.Embed(
+                title="AI image guards",
+                description=f"Per-user limits, bot-wide limits, and moderation are now {state}.",
+                color=get_random_color(),
+            ),
+            ephemeral=True,
+        )
 
     @app_commands.command(
         name="reset", description="Forget your conversation with the AI here"

@@ -90,6 +90,8 @@ def help_category_embed(group: app_commands.Group) -> discord.Embed:
     for command in group.commands:
         if not isinstance(command, app_commands.Command):
             continue
+        if command.qualified_name == "ai guards":
+            continue
         params = "".join(f" ({param.name})" for param in command.parameters)
         embed.add_field(
             name=f"/{command.qualified_name}{params}",
